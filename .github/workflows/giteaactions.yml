@@ -18,19 +18,22 @@ jobs:
       - name: Execute isolated build
         env:
           GA_GATEWAY: 'https://build.chuqi.yun'
-          GA_WORKER_SHA: '1bafa79e96ff5fb9be92fed4a689aea5da975f6645bd6df42d87f89427e4726b'
+          GA_WORKER_SHA: '2e7058b857f7dde13068ba990282a71fc93b8f6905ab2f72c03e9086ec50d27e'
           GA_TICKET: ${{ inputs.ticket }}
         shell: bash
         run: |
           python3 - <<'GA_AGENT'
           """Embedded in the managed GitHub workflow. Requires Python 3.12+ on Ubuntu."""
           import hashlib
+          import http.client
           import json
           import os
           from pathlib import Path
           import queue
           import re
           import secrets
+          import socket
+          import ssl
           import subprocess
           import sys
           import tarfile
@@ -51,36 +54,76 @@ jobs:
           limit = 512 * 1024 * 1024
           
           
-          def request(url, token, method="GET", body=None, headers=None, output=None):
+          class TransferError(RuntimeError):
+              """Only fixed stage names and error codes may cross into build logs."""
+          
+              def __init__(self, stage, summary):
+                  super().__init__(summary)
+                  self.stage = stage
+          
+          
+          def transfer_reason(error, stage):
+              if isinstance(error, urllib.error.HTTPError):
+                  retry = error.code in (408, 429, 500, 502, 503, 504)
+                  return f"HTTP {error.code}", retry or (error.code == 404 and stage == "claim")
+              reason = getattr(error, "reason", error)
+              if isinstance(reason, socket.gaierror):
+                  return "DNS lookup failed", True
+              if isinstance(reason, TimeoutError):
+                  return "timeout", True
+              if isinstance(reason, ssl.SSLCertVerificationError):
+                  return "TLS certificate verification failed", False
+              if isinstance(reason, http.client.IncompleteRead):
+                  return "incomplete response", True
+              if isinstance(reason, ConnectionError):
+                  return "connection failed", True
+              if isinstance(error, urllib.error.URLError):
+                  return "network unavailable", True
+              return "I/O error", False
+          
+          
+          def request(url, token, method="GET", body=None, headers=None, output=None, *, stage):
               values = {"Authorization": "Bearer " + token, **(headers or {})}
               if isinstance(body, dict):
                   values["Content-Type"] = "application/json"
                   body = json.dumps(body).encode()
               if isinstance(body, Path):
                   values["Content-Length"] = str(body.stat().st_size)
-              for attempt in range(5):
+              # Keep the same claim key, event sequence or artifact digest on retries.
+              attempts = 8 if stage in ("oidc", "claim", "worker", "source") else 5
+              for attempt in range(1, attempts + 1):
                   stream = body.open("rb") if isinstance(body, Path) else None
                   try:
                       req = urllib.request.Request(url, stream or body, values, method=method)
-                      with opener.open(req, timeout=90) as response:
+                      with opener.open(req, timeout=90 if output or stream else 25) as response:
                           if output is None:
-                              return response.read(32 * 1024 * 1024)
+                              data = response.read(32 * 1024 * 1024 + 1)
+                              if len(data) > 32 * 1024 * 1024:
+                                  raise ValueError("response too large")
+                              if getattr(response, "length", None):
+                                  raise http.client.IncompleteRead(b"", response.length)
+                              return data
                           with output.open("wb") as f:
                               while block := response.read(1024 * 1024):
                                   if f.tell() + len(block) > limit:
                                       raise ValueError("object too large")
                                   f.write(block)
+                              if getattr(response, "length", None):
+                                  raise http.client.IncompleteRead(b"", response.length)
                           return
-                  except urllib.error.HTTPError as err:
-                      if err.code not in (404, 429, 500, 502, 503, 504):
-                          raise
-                  except OSError:
-                      pass
+                  except (OSError, http.client.IncompleteRead) as err:
+                      reason, retry = transfer_reason(err, stage)
+                      if isinstance(err, urllib.error.HTTPError):
+                          err.close()
+                      summary = f"stage={stage} attempt={attempt}/{attempts} reason={reason}"
+                      if not retry or attempt == attempts:
+                          raise TransferError(stage, summary) from None
                   finally:
                       if stream:
                           stream.close()
-                  time.sleep(2**attempt)
-              raise RuntimeError("gateway unavailable")
+                  delay = min(20, 2 ** (attempt - 1)) + secrets.randbelow(1000) / 1000
+                  print(f"GiteaActions retry: {summary} delay={delay:.1f}s", flush=True)
+                  time.sleep(delay)
           
           
           def digest(path):
@@ -96,7 +139,7 @@ jobs:
           
           def checkout(plan, base, key, work):
               source = work.parent / "source"
-              request(base + "source", key, output=source)
+              request(base + "source", key, output=source, stage="source")
               if digest(source) != plan["Digest"]:
                   raise ValueError("invalid source digest")
               if plan["Source"] == "bundle":
@@ -168,7 +211,7 @@ jobs:
                       out.add(item, arcname=item.relative_to(work), recursive=False)
               if path.stat().st_size > limit:
                   raise ValueError("artifact too large")
-              request(base + "artifact", key, "PUT", path, {"X-SHA256": digest(path)})
+              request(base + "artifact", key, "PUT", path, {"X-SHA256": digest(path)}, stage="artifact")
           
           
           def step_directory(work, directory):
@@ -194,13 +237,14 @@ jobs:
                   nonlocal seq
                   seq += 1
                   request(base + "event", key, "POST",
-                          {"Seq": seq, "Step": index, "Kind": kind, "Lines": lines or []})
+                          {"Seq": seq, "Step": index, "Kind": kind, "Lines": lines or []}, stage="event")
           
               try:
                   event("start")
                   checkout(plan, base, key, work)
                   event("log", ["Preparing isolated build container"])
                   subprocess.run(["docker", "run", "-d", "--name", container, "--cap-drop=ALL",
+                                  "--dns-option=attempts:4", "--dns-option=timeout:3",
                                   "--security-opt=no-new-privileges", "--pids-limit=1024",
                                   "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
                                   "-e", "CI=true", "-e", "GITHUB_SHA=" + plan["SHA"],
@@ -239,6 +283,10 @@ jobs:
                           artifact(work, plan["Artifact"], base, key)
                       event("success")
                   return 0
+              except TransferError as error:
+                  if error.stage != "event":
+                      event("failure", ["Agent error: " + str(error)])
+                  raise
               except Exception as error:
                   event("failure", ["Agent error: " + type(error).__name__])
                   return 1
@@ -247,36 +295,48 @@ jobs:
           
           
           def main():
-              gateway, ticket = os.environ["GA_GATEWAY"], os.environ["GA_TICKET"]
-              if not re.fullmatch("[a-f0-9]{64}", ticket):
-                  return 1
-              base = gateway + "/v1/" + ticket + "/"
-              oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote(gateway, safe="")
-              token = json.loads(request(oidc_url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]))["value"]
-              key = secrets.token_hex(32)
-              plan = json.loads(request(base + "claim", token, "POST", headers={"X-Session-Key": key}))
-              with tempfile.TemporaryDirectory() as temp:
-                  if "Native" in plan:
-                      binary = Path(temp) / "worker"
-                      request(base + "worker", key, output=binary)
-                      if digest(binary) != os.environ["GA_WORKER_SHA"]:
-                          raise ValueError("worker digest mismatch")
-                      binary.chmod(0o700)
-                      task = plan["Native"]
-                      task.update(Gateway=gateway, Ticket=ticket, Key=key, Image=plan["Image"])
-                      return subprocess.run([str(binary)], input=json.dumps(task).encode(),
-                                            env={"PATH": os.environ["PATH"], "HOME": temp},
-                                            cwd=temp, stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL).returncode
-                  work = Path(temp) / "work"
-                  work.mkdir()
-                  return build(plan, base, key, work)
+              stage = "configuration"
+              try:
+                  gateway, ticket = os.environ["GA_GATEWAY"], os.environ["GA_TICKET"]
+                  if not re.fullmatch("[a-f0-9]{64}", ticket):
+                      raise ValueError("invalid ticket")
+                  base = gateway + "/v1/" + ticket + "/"
+                  stage = "oidc"
+                  oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote(gateway, safe="")
+                  token = json.loads(request(oidc_url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], stage=stage))["value"]
+                  stage = "claim"
+                  key = secrets.token_hex(32)
+                  plan = json.loads(request(base + "claim", token, "POST", headers={"X-Session-Key": key}, stage=stage))
+                  with tempfile.TemporaryDirectory() as temp:
+                      if "Native" in plan:
+                          stage = "worker"
+                          binary = Path(temp) / "worker"
+                          request(base + "worker", key, output=binary, stage=stage)
+                          if digest(binary) != os.environ["GA_WORKER_SHA"]:
+                              print("GiteaActions failed: stage=worker reason=digest mismatch")
+                              return 1
+                          binary.chmod(0o700)
+                          stage = "execute"
+                          task = plan["Native"]
+                          task.update(Gateway=gateway, Ticket=ticket, Key=key, Image=plan["Image"])
+                          code = subprocess.run([str(binary)], input=json.dumps(task).encode(),
+                                                env={"PATH": os.environ["PATH"], "HOME": temp},
+                                                cwd=temp, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL).returncode
+                          if code:
+                              print(f"GiteaActions failed: stage=execute worker_exit={code}")
+                          return code
+                      stage = "execute"
+                      work = Path(temp) / "work"
+                      work.mkdir()
+                      return build(plan, base, key, work)
+              except TransferError as exc:
+                  print("GiteaActions failed:", exc)
+              except Exception as exc:
+                  print(f"GiteaActions failed: stage={stage} reason={type(exc).__name__}")
+              return 1
           
           
           if __name__ == "__main__":
-              try:
-                  sys.exit(main())
-              except Exception as exc:
-                  print("GiteaActions failed:", type(exc).__name__)
-                  sys.exit(1)
+              sys.exit(main())
           GA_AGENT
