@@ -171,6 +171,19 @@ jobs:
               request(base + "artifact", key, "PUT", path, {"X-SHA256": digest(path)})
           
           
+          def step_directory(work, directory):
+              # Check at step start because earlier commands can create or replace directories.
+              relative = Path(directory)
+              if relative.anchor or ".." in relative.parts or "\\" in directory:
+                  return None
+              current = work
+              for part in relative.parts:
+                  current = current / part
+                  if current.is_symlink() or not current.is_dir():
+                      return None
+              return (Path("/workspace") / relative).as_posix()
+          
+          
           def build(plan, base, key, work):
               seq = 0
               container = "ga-" + secrets.token_hex(12)
@@ -192,12 +205,17 @@ jobs:
                                   "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
                                   "-e", "CI=true", "-e", "GITHUB_SHA=" + plan["SHA"],
                                   "-e", "GITHUB_REPOSITORY=" + plan["Repository"],
+                                  "-e", "GITHUB_WORKSPACE=/workspace", "-e", "GITEA_WORKSPACE=/workspace",
                                   "-v", f"{work}:/workspace", "-w", "/workspace",
                                   "--entrypoint", "sleep", plan["Image"], "infinity"], check=True, **quiet)
                   event("success")
                   for index, step in enumerate(plan["Steps"][1:], 1):
                       event("start")
-                      args = ["docker", "exec", "-i"]
+                      directory = step_directory(work, step.get("WorkingDirectory", ""))
+                      if directory is None:
+                          event("failure", ["working-directory must exist inside the repository without symlinks"])
+                          return 1
+                      args = ["docker", "exec", "-i", "-w", directory]
                       for name, value in (step["Env"] or {}).items():
                           args.extend(["-e", name + "=" + value])
                       shell = ["sh", "-e"] if step["Shell"] == "sh" else ["bash", "-eo", "pipefail"]
